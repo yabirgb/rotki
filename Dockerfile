@@ -5,19 +5,36 @@ ARG BUILDARCH
 ENV CYPRESS_INSTALL_BINARY=0
 ENV NODE_OPTIONS="--max-old-space-size=4096"
 
-WORKDIR /app
-COPY frontend/ .
-# The pnpm store is cached so a rebuild re-resolves rather than re-downloads.
-RUN --mount=type=cache,target=/pnpm-store \
-    if [ "$BUILDARCH" != "amd64" ]; then \
+# Install OS build tools and corepack before copying any repo files so this
+# layer stays cached across all frontend and dependency changes.
+RUN if [ "$BUILDARCH" != "amd64" ]; then \
       apt-get update && \
-      apt-get install -y build-essential python3 --no-install-recommends; \
+      apt-get install -y --no-install-recommends build-essential python3 && \
+      rm -rf /var/lib/apt/lists/*; \
     fi && \
     npm install -g corepack@latest && \
-    corepack enable && \
+    corepack enable
+
+WORKDIR /app
+
+# Copy only workspace manifests, lockfile, patches, and install lifecycle
+# scripts first so dependency installation is cached across frontend source edits.
+COPY frontend/package.json frontend/pnpm-workspace.yaml frontend/pnpm-lock.yaml ./
+COPY frontend/patches/ ./patches/
+COPY frontend/scripts/check-versions.js ./scripts/check-versions.js
+COPY frontend/app/package.json ./app/package.json
+COPY frontend/app/scripts/postinstall.js ./app/scripts/postinstall.js
+COPY frontend/common/package.json ./common/package.json
+COPY frontend/dev-proxy/package.json ./dev-proxy/package.json
+
+# The pnpm store is cached so lockfile changes re-resolve rather than re-download.
+RUN --mount=type=cache,id=pnpm-store,target=/pnpm-store \
     pnpm config set store-dir /pnpm-store && \
-    pnpm install --frozen-lockfile && \
-    pnpm run docker:build
+    pnpm install --frozen-lockfile
+
+COPY frontend/ .
+RUN pnpm run docker:build && \
+    find /app/app/dist -perm /6000 -type f -exec chmod a-s {} +
 
 # The base image only provides rustup; the version comes from rust-toolchain.toml,
 # installed here and made the default so cargo outside /app uses it as well.
@@ -30,70 +47,99 @@ RUN rustup toolchain install --no-self-update && \
 
 FROM rust-toolchain AS rust-build-stage
 
+# Pre-compile all third-party crates (notably vendored OpenSSL and SQLCipher)
+# from manifests and build scripts alone so source-only edits hit the Docker
+# layer cache locally and in remote CI caches.
 COPY Cargo.toml Cargo.lock ./
-COPY colibri/ ./colibri
-COPY crates/ ./crates
-# Build both shipped Rust binaries from their shared workspace. The registry and
-# target caches preserve the expensive vendored OpenSSL/SQLCipher build, while
-# the single Cargo invocation lets Colibri and Starling reuse common artifacts.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/tmp/cargo-target \
-    CARGO_TARGET_DIR=/tmp/cargo-target \
+COPY colibri/Cargo.toml colibri/build.rs ./colibri/
+COPY crates/build-support/ ./crates/build-support/
+COPY crates/starling/Cargo.toml crates/starling/build.rs ./crates/starling/
+COPY crates/starling-core/Cargo.toml ./crates/starling-core/
+COPY crates/starling-proxy/Cargo.toml ./crates/starling-proxy/
+
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    mkdir -p colibri/src crates/starling/src crates/starling-core/src crates/starling-core/tests/support crates/starling-proxy/src && \
+    printf 'fn main() {}\n' > colibri/src/main.rs && \
+    printf 'fn main() {}\n' > crates/starling/src/main.rs && \
+    printf 'fn main() {}\n' > crates/starling-core/tests/support/fake_bootloader.rs && \
+    touch crates/starling-core/src/lib.rs crates/starling-proxy/src/lib.rs && \
     cargo build --release --locked -p colibri -p starling && \
-    mkdir -p /tmp/dist/colibri/release && \
-    mkdir -p /tmp/dist/starling/release && \
-    cp /tmp/cargo-target/release/colibri /tmp/dist/colibri/release/colibri && \
-    cp /tmp/cargo-target/release/starling /tmp/dist/starling/release/starling
+    cargo clean --release -p colibri -p starling -p starling-core -p starling-proxy && \
+    rm -rf colibri/src crates/starling/src crates/starling-core/src crates/starling-core/tests crates/starling-proxy/src
+
+# Copy only production sources and embedded assets so Rust test/doc edits never
+# invalidate the release build.
+COPY colibri/src/ ./colibri/src/
+COPY colibri/data/ ./colibri/data/
+COPY crates/starling/src/ ./crates/starling/src/
+COPY crates/starling-core/src/ ./crates/starling-core/src/
+COPY crates/starling-core/tests/support/fake_bootloader.rs ./crates/starling-core/tests/support/fake_bootloader.rs
+COPY crates/starling-proxy/src/ ./crates/starling-proxy/src/
+
+# Build both shipped Rust binaries from their shared workspace in one Cargo
+# invocation so Colibri and Starling reuse common artifacts.
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    cargo build --release --locked -p colibri -p starling && \
+    mkdir -p /tmp/dist/colibri/release /tmp/dist/starling/release && \
+    cp target/release/colibri /tmp/dist/colibri/release/colibri && \
+    cp target/release/starling /tmp/dist/starling/release/starling && \
+    chmod a-s /tmp/dist/colibri/release/colibri /tmp/dist/starling/release/starling
 
 FROM python:3.14-bookworm AS backend-build-stage
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-# The non-amd64 PyInstaller bootloader is built from source below. Copy the Rust
-# toolchain from rust-toolchain rather than from rust-build-stage, so both stages
-# can still build in parallel.
+ARG TARGETARCH
+ARG PYINSTALLER_VERSION=v6.21.0
+ENV UV_LINK_MODE=copy
+
+# On non-amd64, PyInstaller ships no prebuilt Linux bootloader. Build its wheel
+# once before copying Rust or syncing Python deps so it only invalidates when
+# the base image, uv, or PYINSTALLER_VERSION changes.
+RUN --mount=type=cache,id=uv-cache-${TARGETARCH},target=/root/.cache/uv \
+    if [ "$TARGETARCH" != "amd64" ]; then \
+      git clone --depth 1 --branch "${PYINSTALLER_VERSION}" https://github.com/pyinstaller/pyinstaller.git /tmp/pyinstaller && \
+      cd /tmp/pyinstaller/bootloader && python3 ./waf all && cd /tmp/pyinstaller && \
+      uv build --wheel --out-dir /tmp/pyinstaller-wheels . && \
+      rm -rf /tmp/pyinstaller; \
+    fi
+
+# Copy the Rust toolchain from rust-toolchain rather than from rust-build-stage,
+# so both stages can still build in parallel.
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 
-ARG TARGETARCH
-ARG ROTKI_VERSION
-ENV PACKAGE_FALLBACK_VERSION=$ROTKI_VERSION
-ARG PYINSTALLER_VERSION=v6.21.0
-
 WORKDIR /app
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=cache,id=uv-cache-${TARGETARCH},target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     uv sync --frozen --no-dev --no-install-workspace
 
-COPY . /app
-
-RUN sed "s/fallback_version.*/fallback_version = \"$PACKAGE_FALLBACK_VERSION\"/" -i pyproject.toml && \
-    uv sync --locked --no-dev && \
+# Install PyInstaller into the venv before copying application source so source
+# edits never re-install PyInstaller.
+RUN --mount=type=cache,id=uv-cache-${TARGETARCH},target=/root/.cache/uv \
     if [ "$TARGETARCH" != "amd64" ]; then \
-      git clone https://github.com/pyinstaller/pyinstaller.git && \
-      cd pyinstaller && git checkout ${PYINSTALLER_VERSION} && \
-      cd bootloader && uv run --project /app --no-sync python ./waf all && cd .. && \
-      uv pip install "pyinstaller @ ."; \
+      uv pip install /tmp/pyinstaller-wheels/pyinstaller-*.whl; \
     else \
-      uv pip install pyinstaller==${PYINSTALLER_VERSION}; \
-    fi && \
-    cd /app && \
-    uv run --no-sync python -c "import sys;from rotkehlchen.db.misc import detect_sqlcipher_version; version = detect_sqlcipher_version();sys.exit(0) if version == 4 else sys.exit(1)" && \
-    PYTHONOPTIMIZE=2 uv run --no-sync pyinstaller --noconfirm --clean --distpath /tmp/dist rotkehlchen.spec
+      uv pip install "pyinstaller==${PYINSTALLER_VERSION}"; \
+    fi
 
-# Layout stage: assemble everything the runtime needs, while a shell still
-# exists. The final stage is distroless and has none, so nothing can be computed
-# there -- the version-stamped core binary has to be resolved here instead.
-FROM debian:12-slim AS layout-stage
+# Copy only the files needed to install and freeze the backend package so edits
+# to frontend/, colibri/, crates/, docs/, or tests/ never invalidate this stage.
+COPY pyproject.toml uv.lock README.md LICENSE.md rotkehlchen.spec ./
+COPY tools/pyinstaller_hooks ./tools/pyinstaller_hooks
+COPY rotkehlchen_mock ./rotkehlchen_mock
+COPY rotkehlchen ./rotkehlchen
 
-COPY --from=backend-build-stage /tmp/dist /opt/rotki
-COPY --from=rust-build-stage /tmp/dist/colibri/release/colibri /opt/rotki/colibri
-COPY --from=rust-build-stage /tmp/dist/starling/release/starling /opt/rotki/starling
-COPY --from=frontend-build-stage /app/app/dist /opt/rotki/frontend
+# Declare ROTKI_VERSION as late as possible: dev builds stamp a date-based
+# version every day, so placing it earlier invalidates dependency layers.
+ARG ROTKI_VERSION
+ENV PACKAGE_FALLBACK_VERSION=$ROTKI_VERSION
 
 # Give the core binary a stable name *in place*, rather than symlinking it onto
 # /usr/sbin as the nginx-era image did. Two reasons:
@@ -107,19 +153,31 @@ COPY --from=frontend-build-stage /app/app/dist /opt/rotki/frontend
 #
 # Also clear any setuid/setgid bit on the payload we are about to ship. The
 # distroless base has none of its own, so this covers only what we add.
-RUN APP=$(find "/opt/rotki" -name "rotki-core-*-linux" | head -n 1) && \
+RUN --mount=type=cache,id=uv-cache-${TARGETARCH},target=/root/.cache/uv \
+    if [ -n "$PACKAGE_FALLBACK_VERSION" ]; then \
+      sed "s/fallback_version.*/fallback_version = \"$PACKAGE_FALLBACK_VERSION\"/" -i pyproject.toml; \
+    fi && \
+    uv sync --locked --no-dev --inexact && \
+    uv run --no-sync python -c "import sys;from rotkehlchen.db.misc import detect_sqlcipher_version; version = detect_sqlcipher_version();sys.exit(0) if version == 4 else sys.exit(1)" && \
+    PYTHONOPTIMIZE=2 uv run --no-sync pyinstaller --noconfirm --clean --distpath /tmp/dist rotkehlchen.spec && \
+    APP=$(find /tmp/dist -name "rotki-core-*-linux" | head -n 1) && \
+    test -n "${APP}" && \
     echo "core binary: ${APP}" && \
-    mv "${APP}" /opt/rotki/rotki-core/rotki && \
-    find /opt/rotki -perm /6000 -type f -exec chmod a-s {} + || true
+    mv "${APP}" /tmp/dist/rotki-core/rotki && \
+    find /tmp/dist/rotki-core -perm /6000 -type f -exec chmod a-s {} +
 
-# Stage libz into a rootfs tree at its real multiarch path, so the runtime can
-# pull it with a single arch-agnostic COPY. Hardcoding /usr/lib/x86_64-linux-gnu
-# breaks the arm64 build, where zlib lives under aarch64-linux-gnu; the exact
-# patch version in the SONAME symlink target also varies. Resolve the real
-# directory here (a shell exists) and copy the SONAME plus its target,
-# preserving the symlink with `cp -a`.
+# Layout stage: stage libz into a rootfs tree at its real multiarch path while a
+# shell still exists (the final stage is distroless and has none). Hardcoding
+# /usr/lib/x86_64-linux-gnu breaks the arm64 build, where zlib lives under
+# aarch64-linux-gnu; the exact patch version in the SONAME symlink target also
+# varies. Resolve the real directory here and copy the SONAME plus its target,
+# preserving the symlink with `cp -a`. Keeping this stage free of app payloads
+# lets it stay cached forever and run in parallel with all builders.
+FROM debian:12-slim AS layout-stage
+
 RUN set -eux; \
     libz=$(find /usr/lib /lib -name 'libz.so.1' 2>/dev/null | head -n 1); \
+    test -n "${libz}"; \
     libdir=$(dirname "${libz}"); \
     mkdir -p "/rootfs${libdir}"; \
     cp -a "${libdir}"/libz.so.1* "/rootfs${libdir}/"
@@ -156,14 +214,21 @@ FROM gcr.io/distroless/cc-debian12:latest@sha256:e8e7ee4b8b106d4c5fde9e422a321b2
 
 LABEL maintainer="Rotki Solutions GmbH <info@rotki.com>"
 
+# Copy each independent component in its own layer, ordered from least to most
+# volatile, so a change in one component doesn't re-copy or re-push the others.
+COPY --from=layout-stage /rootfs/ /
+COPY --from=backend-build-stage /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=rust-build-stage /tmp/dist/starling/release/starling /opt/rotki/starling
+COPY --from=rust-build-stage /tmp/dist/colibri/release/colibri /opt/rotki/colibri
+COPY --from=backend-build-stage /tmp/dist/rotki-core /opt/rotki/rotki-core
+COPY --from=frontend-build-stage /app/app/dist /opt/rotki/frontend
+
+# Keep commit/version build args after all COPY layers: ENV only mutates image
+# config metadata, so changing REVISION/ROTKI_VERSION won't invalidate payload layers.
 ARG REVISION
 ARG ROTKI_VERSION
 ENV REVISION=$REVISION
 ENV ROTKI_VERSION=$ROTKI_VERSION
-
-COPY --from=layout-stage /rootfs/ /
-COPY --from=backend-build-stage /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=layout-stage /opt/rotki /opt/rotki
 
 VOLUME ["/data", "/logs", "/config"]
 
