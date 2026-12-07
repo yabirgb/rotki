@@ -25,6 +25,7 @@ from rotkehlchen.accounting.cost_basis.lots import (
     ACB_POOL_DEPLETED,
     ACB_SOURCE_EVENT_IDS,
     BASIS_DEPENDENCY_EVENT_IDS,
+    BASIS_TRANSFER_IN_EVENT_ID,
     COUNTS_COST_BASIS,
     SWAP_OUT_EVENT_ID,
     BasisSource,
@@ -710,6 +711,7 @@ class _CostBasisPass:
             acb_source_event_ids: Sequence[int] | None = None,
             swap_out_event_id: int | None = None,
             counts_cost_basis: bool | None = None,
+            basis_transfer_in_event_id: int | None = None,
     ) -> None:
         assert event.identifier is not None
         lots_json: str | None
@@ -731,6 +733,8 @@ class _CostBasisPass:
                 spend_metadata[SWAP_OUT_EVENT_ID] = swap_out_event_id
             if counts_cost_basis is not None:
                 spend_metadata[COUNTS_COST_BASIS] = counts_cost_basis
+            if basis_transfer_in_event_id is not None:
+                spend_metadata[BASIS_TRANSFER_IN_EVENT_ID] = basis_transfer_in_event_id
             if basis_dependency_event_ids:
                 spend_metadata[BASIS_DEPENDENCY_EVENT_IDS] = list(basis_dependency_event_ids)
             if lots_consumed and self.settings.cost_basis_method == CostBasisMethod.ACB:
@@ -1120,6 +1124,7 @@ class _CostBasisPass:
             count_entire_amount_spend=count_entire_amount_spend,
             result=result,
         )
+        is_taxable = counts_cost_basis or count_entire_amount_spend
         self.add_row(
             event=event,
             bucket=bucket,
@@ -1130,16 +1135,14 @@ class _CostBasisPass:
             taxfree_pnl=taxfree_pnl,
             basis_removed=result.basis_removed,
             post_spend_basis_remaining=self.lots.basis_remaining(bucket),
-            is_taxable=counts_cost_basis or count_entire_amount_spend,
+            is_taxable=is_taxable,
             basis_dependency_event_ids=(
                 () if swap_proceeds is None else swap_proceeds.dependency_event_ids
             ),
             swap_out_event_id=(
                 None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
             ),
-            counts_cost_basis=(
-                True if swap_proceeds is not None and counts_cost_basis else None
-            ),
+            counts_cost_basis=counts_cost_basis if is_taxable else None,
         )
 
     def _apply_fiat_event(
@@ -1200,6 +1203,7 @@ class _CostBasisPass:
                 swap_out_event_id=(
                     None if swap_proceeds is None else swap_proceeds.fee_paid_for_out_event_id
                 ),
+                counts_cost_basis=False,
             )
             return
 
@@ -1297,6 +1301,7 @@ class _CostBasisPass:
                 realized_pnl=ZERO,
                 basis_removed=basis,
                 post_spend_basis_remaining=self.lots.basis_remaining(source),
+                basis_transfer_in_event_id=in_event.identifier,
             )
         return True
 
