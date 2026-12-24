@@ -10,6 +10,8 @@ cost-basis lots, unpriced event counts, and ignored-event materialization.
 import copy
 import itertools
 import json
+import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 from unittest.mock import MagicMock, patch
@@ -29,7 +31,9 @@ from rotkehlchen.chain.evm.accounting.structures import BaseEventSettings, TxAcc
 from rotkehlchen.chain.evm.types import ChainID, string_to_evm_address
 from rotkehlchen.constants import ONE, ZERO
 from rotkehlchen.constants.assets import A_ETH, A_USD
+from rotkehlchen.constants.misc import DEFAULT_SQL_VM_INSTRUCTIONS_CB
 from rotkehlchen.db.accounting_rules import DBAccountingRules
+from rotkehlchen.db.dbhandler import DBHandler
 from rotkehlchen.db.filtering import HistoryEventFilterQuery
 from rotkehlchen.db.history_events import DBHistoryEvents
 from rotkehlchen.db.settings import ModifiableDBSettings
@@ -55,6 +59,7 @@ from rotkehlchen.tests.fixtures.accounting import (
     _ensure_accounting_rules,
     _read_rules_from_file,
 )
+from rotkehlchen.tests.utils.database import mock_dbhandler_sync_globaldb_assets
 from rotkehlchen.tests.utils.ethereum import TEST_ADDR1, TEST_ADDR2
 from rotkehlchen.tests.utils.factories import make_evm_tx_hash
 from rotkehlchen.types import (
@@ -65,10 +70,12 @@ from rotkehlchen.types import (
     Timestamp,
     TimestampMS,
 )
+from rotkehlchen.user_messages import MessagesAggregator
 from rotkehlchen.utils.misc import ts_sec_to_ms
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
+    from pathlib import Path
 
     from rotkehlchen.accounting.mixins.event import AccountingEventMixin
     from rotkehlchen.accounting.pot import AccountingPot
@@ -79,7 +86,6 @@ if TYPE_CHECKING:
         LINKABLE_ACCOUNTING_PROPERTIES,
         LINKABLE_ACCOUNTING_SETTINGS_NAME,
     )
-    from rotkehlchen.db.dbhandler import DBHandler
     from rotkehlchen.locations.types import LocationIdentifier
 
 BASE_TS: Final = 1_700_000_000
@@ -706,9 +712,16 @@ def _make_chains_aggregator(
 
     def _get_evm_manager(chain_id: ChainID) -> MagicMock:
         manager = MagicMock()
-        manager.accounting_aggregator = (
-            eth_aggregator if chain_id == ChainID.ETHEREUM else empty_aggregator
-        )
+        if use_real_evm_accountants and chain_id == ChainID.ETHEREUM:
+            manager.accounting_aggregator = eth_aggregator
+        elif use_real_evm_accountants and chain_id == ChainID.ARBITRUM_ONE:
+            manager.accounting_aggregator = _RealProtocolEVMAccountingAggregator(
+                node_inquirer=node_inquirer_stub,
+                msg_aggregator=database.msg_aggregator,
+                modules_path='',
+            )
+        else:
+            manager.accounting_aggregator = empty_aggregator
         return manager
 
     chains_aggregator = MagicMock()
@@ -1074,4 +1087,335 @@ def run_parity_scenario(database: DBHandler, scenario: ParityScenario) -> Parity
         leaked_ignored_rows=leaked_ignored_rows,
         old_events=old_events,
         new_cost_basis_rows=new_cost_basis_rows,
+    )
+
+
+@dataclass(frozen=True)
+class IsolatedPipelineResult:
+    """Result from running legacy on an untouched DB copy and history clean/incremental."""
+    legacy_taxable: FVal
+    legacy_free: FVal
+    legacy_events: list[ProcessedAccountingEvent]
+    legacy_windows: dict[str, tuple[FVal, FVal]]
+    clean_taxable: FVal
+    clean_free: FVal
+    clean_cost_basis_rows: list[dict[str, Any]]
+    clean_data_issues: list[tuple[str, str | None]]
+    clean_windows: dict[str, tuple[FVal, FVal]]
+    incremental_taxable: FVal
+    incremental_free: FVal
+    incremental_cost_basis_rows: list[dict[str, Any]]
+    incremental_data_issues: list[tuple[str, str | None]]
+    incremental_windows: dict[str, tuple[FVal, FVal]]
+
+    def assert_clean_matches_incremental(self) -> None:
+        """Assert clean and incremental history runs produce identical PnL, rows, and issues."""
+        assert self.incremental_taxable == self.clean_taxable, (
+            f'incremental_taxable={self.incremental_taxable} != clean_taxable={self.clean_taxable}'
+        )
+        assert self.incremental_free == self.clean_free, (
+            f'incremental_free={self.incremental_free} != clean_free={self.clean_free}'
+        )
+        assert self.incremental_windows == self.clean_windows, (
+            f'incremental_windows={self.incremental_windows} != clean_windows={self.clean_windows}'
+        )
+        assert self.incremental_data_issues == self.clean_data_issues, (
+            f'incremental_data_issues={self.incremental_data_issues} != '
+            f'clean_data_issues={self.clean_data_issues}'
+        )
+
+        def _row_signature(rows: Sequence[Mapping[str, Any]]) -> list[tuple[Any, ...]]:
+            return [
+                (
+                    row['group_identifier'],
+                    row['event_type'],
+                    row['event_subtype'],
+                    row['timestamp'],
+                    row['sequence_index'],
+                    row['location'],
+                    row['location_label'],
+                    row['protocol'],
+                    row['asset'],
+                    row['direction'],
+                    row['basis_per_unit'],
+                    row['proceeds'],
+                    row['realized_pnl'],
+                    row['taxfree_pnl'],
+                    row['is_taxable'],
+                )
+                for row in rows
+            ]
+
+        assert _row_signature(self.incremental_cost_basis_rows) == _row_signature(
+            self.clean_cost_basis_rows,
+        )
+
+
+@contextmanager
+def clone_database(source_db: DBHandler, target_dir: Path) -> Generator[DBHandler]:
+    """Create an isolated on-disk copy of `source_db` and yield a connected `DBHandler`."""
+    with source_db.user_write() as cursor:
+        cursor.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+    shutil.copytree(source_db.user_data_dir, target_dir)
+    with mock_dbhandler_sync_globaldb_assets():
+        cloned = DBHandler(
+            user_data_dir=target_dir,
+            password=source_db.password,
+            msg_aggregator=MessagesAggregator(),
+            initial_settings=None,
+            sql_vm_instructions_cb=DEFAULT_SQL_VM_INSTRUCTIONS_CB,
+            resume_from_backup=False,
+        )
+    try:
+        yield cloned
+    finally:
+        cloned.disconnect()
+
+
+def _configure_scenario_db(
+        database: DBHandler,
+        scenario: ParityScenario,
+) -> Asset:
+    settings_dict = dict(scenario.settings)
+    raw_main_currency = settings_dict.pop('main_currency', A_USD)
+    main_currency = raw_main_currency.resolve_to_asset_with_oracles()
+    ignored_action_ids = {
+        item if isinstance(item, str) else item.group_identifier
+        for item in scenario.ignored_actions
+    }
+
+    with database.user_write() as write_cursor:
+        database.set_settings(
+            write_cursor,
+            ModifiableDBSettings(
+                main_currency=main_currency,
+                cost_basis_method=scenario.method,
+                **settings_dict,
+            ),
+        )
+        if scenario.blockchain_accounts:
+            database.add_blockchain_accounts(
+                write_cursor=write_cursor,
+                account_data=list(scenario.blockchain_accounts),
+            )
+        for asset in scenario.ignored_assets:
+            database.add_to_ignored_assets(write_cursor=write_cursor, asset=asset)
+        if ignored_action_ids:
+            database.add_to_ignored_action_ids(
+                write_cursor=write_cursor,
+                identifiers=list(ignored_action_ids),
+            )
+
+    if scenario.use_default_rules:
+        _load_default_accounting_rules(database)
+
+    if scenario.rules:
+        db_rules = DBAccountingRules(database)
+        for rule_spec in scenario.rules:
+            db_rules.add_accounting_rule(
+                event_type=rule_spec.event_type,
+                event_subtype=rule_spec.event_subtype,
+                counterparty=rule_spec.counterparty,
+                rule=BaseEventSettings(
+                    taxable=rule_spec.taxable,
+                    count_entire_amount_spend=rule_spec.count_entire_amount_spend,
+                    count_cost_basis_pnl=rule_spec.count_cost_basis_pnl,
+                    accounting_treatment=rule_spec.accounting_treatment,
+                ),
+                links=dict(rule_spec.links),
+                force_update=rule_spec.force_update,
+                event_ids=list(rule_spec.event_ids) if rule_spec.event_ids is not None else None,
+            )
+
+    return main_currency
+
+
+def _insert_events(database: DBHandler, events: Sequence[HistoryBaseEntry]) -> None:
+    if not events:
+        return
+    with database.user_write() as write_cursor:
+        db_events_writer = DBHistoryEvents(database)
+        for event in events:
+            cloned_event = copy.deepcopy(event)
+            db_events_writer.add_history_event(
+                write_cursor=write_cursor,
+                event=cloned_event,
+            )
+
+
+def _run_legacy_on_db(
+        database: DBHandler,
+        scenario: ParityScenario,
+        start_ts: Timestamp,
+        end_ts: Timestamp,
+) -> tuple[FVal, FVal, list[ProcessedAccountingEvent]]:
+    with database.conn.read_ctx() as cursor:
+        db_events = DBHistoryEvents(database).get_history_events_internal(
+            cursor=cursor,
+            filter_query=HistoryEventFilterQuery.make(
+                from_ts=Timestamp(0),
+                to_ts=end_ts,
+                exclude_untracked_withdrawals=True,
+            ),
+            aggregate_by_group_ids=False,
+        )
+
+    legacy_events: list[AccountingEventMixin] = [
+        *db_events,
+        *scenario.extra_legacy_events,
+    ]
+    legacy_events.sort(key=_legacy_event_sort_key)
+
+    premium = MagicMock()
+    premium.is_active.return_value = True
+    accountant = Accountant(
+        db=database,
+        msg_aggregator=database.msg_aggregator,
+        chains_aggregator=_make_chains_aggregator(
+            database=database,
+            use_real_evm_accountants=scenario.use_real_evm_accountants,
+        ),
+        premium=premium,
+    )
+    accountant.process_history(
+        start_ts=start_ts,
+        end_ts=end_ts,
+        events=legacy_events,
+    )
+    assert len(accountant.pots) == 1
+    pot = accountant.pots[0]
+    return pot.pnls.taxable, pot.pnls.free, list(pot.processed_events)
+
+
+def _load_data_issues(database: DBHandler) -> list[tuple[str, str | None]]:
+    with database.conn.read_ctx() as cursor:
+        return [
+            (kind, asset)
+            for kind, asset in cursor.execute(
+                'SELECT kind, asset FROM data_issues ORDER BY id',
+            ).fetchall()
+        ]
+
+
+def run_isolated_parity_scenario(
+        database: DBHandler,
+        scenario: ParityScenario,
+        tmp_path: Path,
+        *,
+        incremental_split_index: int | None = None,
+        query_windows: Mapping[str, tuple[Timestamp, Timestamp]] | None = None,
+) -> IsolatedPipelineResult:
+    """Run legacy on an untouched DB copy, and history on separate clean and incremental copies."""
+    main_currency = _configure_scenario_db(database, scenario)
+    windows = dict(query_windows or {})
+    split_idx = (
+        len(scenario.events) // 2
+        if incremental_split_index is None
+        else incremental_split_index
+    )
+
+    price_fn = _make_price_fn(scenario, main_currency=main_currency)
+    historian_stub = MagicMock(spec=PriceHistorian)
+    historian_stub.query_historical_price.side_effect = price_fn
+
+    with patch.object(PriceHistorian, '__new__', return_value=historian_stub):
+        # Incremental copy starts from configured DB before any events are inserted.
+        with clone_database(database, tmp_path / 'history_incremental') as inc_db:
+            _insert_events(inc_db, scenario.events[:split_idx])
+            if scenario.run_balance_pass:
+                assert process_historical_balances(inc_db, inc_db.msg_aggregator) is True
+            assert process_cost_basis(inc_db, inc_db.msg_aggregator) is True
+
+            _insert_events(inc_db, scenario.events[split_idx:])
+            if scenario.post_insert_hook is not None:
+                scenario.post_insert_hook(inc_db)
+            if scenario.run_balance_pass:
+                assert process_historical_balances(inc_db, inc_db.msg_aggregator) is True
+            assert process_cost_basis(inc_db, inc_db.msg_aggregator) is True
+
+            inc_total = query_realized_pnl(
+                database=inc_db,
+                filter_query=_pnl_filter(scenario.start_ts, scenario.end_ts),
+                group_by=RealizedPnlGroupBy.ASSET,
+            )
+            assert inc_total['stale'] is False
+            inc_windows: dict[str, tuple[FVal, FVal]] = {}
+            for label, (w_start, w_end) in windows.items():
+                w_res = query_realized_pnl(
+                    database=inc_db,
+                    filter_query=_pnl_filter(w_start, w_end),
+                    group_by=RealizedPnlGroupBy.ASSET,
+                )
+                assert w_res['stale'] is False
+                inc_windows[label] = (
+                    FVal(w_res['total_realized_pnl']),
+                    FVal(w_res['total_taxfree_pnl']),
+                )
+            inc_rows = _load_cost_basis_rows(inc_db)
+            inc_issues = _load_data_issues(inc_db)
+
+        # Populate the full untouched seed DB, then clone separately for legacy and clean history.
+        _insert_events(database, scenario.events)
+        if scenario.post_insert_hook is not None:
+            scenario.post_insert_hook(database)
+
+        with clone_database(database, tmp_path / 'legacy') as legacy_db:
+            legacy_taxable, legacy_free, legacy_events = _run_legacy_on_db(
+                database=legacy_db,
+                scenario=scenario,
+                start_ts=scenario.start_ts,
+                end_ts=scenario.end_ts,
+            )
+            legacy_windows: dict[str, tuple[FVal, FVal]] = {}
+            for label, (w_start, w_end) in windows.items():
+                w_tax, w_free, _ = _run_legacy_on_db(
+                    database=legacy_db,
+                    scenario=scenario,
+                    start_ts=w_start,
+                    end_ts=w_end,
+                )
+                legacy_windows[label] = (w_tax, w_free)
+
+        with clone_database(database, tmp_path / 'history_clean') as clean_db:
+            if scenario.run_balance_pass:
+                assert process_historical_balances(clean_db, clean_db.msg_aggregator) is True
+            assert process_cost_basis(clean_db, clean_db.msg_aggregator) is True
+
+            clean_total = query_realized_pnl(
+                database=clean_db,
+                filter_query=_pnl_filter(scenario.start_ts, scenario.end_ts),
+                group_by=RealizedPnlGroupBy.ASSET,
+            )
+            assert clean_total['stale'] is False
+            clean_windows: dict[str, tuple[FVal, FVal]] = {}
+            for label, (w_start, w_end) in windows.items():
+                w_res = query_realized_pnl(
+                    database=clean_db,
+                    filter_query=_pnl_filter(w_start, w_end),
+                    group_by=RealizedPnlGroupBy.ASSET,
+                )
+                assert w_res['stale'] is False
+                clean_windows[label] = (
+                    FVal(w_res['total_realized_pnl']),
+                    FVal(w_res['total_taxfree_pnl']),
+                )
+            clean_rows = _load_cost_basis_rows(clean_db)
+            clean_issues = _load_data_issues(clean_db)
+
+    return IsolatedPipelineResult(
+        legacy_taxable=legacy_taxable,
+        legacy_free=legacy_free,
+        legacy_events=legacy_events,
+        legacy_windows=legacy_windows,
+        clean_taxable=FVal(clean_total['total_realized_pnl']),
+        clean_free=FVal(clean_total['total_taxfree_pnl']),
+        clean_cost_basis_rows=clean_rows,
+        clean_data_issues=clean_issues,
+        clean_windows=clean_windows,
+        incremental_taxable=FVal(inc_total['total_realized_pnl']),
+        incremental_free=FVal(inc_total['total_taxfree_pnl']),
+        incremental_cost_basis_rows=inc_rows,
+        incremental_data_issues=inc_issues,
+        incremental_windows=inc_windows,
     )
