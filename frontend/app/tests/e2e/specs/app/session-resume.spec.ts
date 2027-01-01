@@ -3,6 +3,9 @@ import { cleanupContext, createLoggedInContext, type SharedTestContext, test } f
 import { confirmInline } from '../../helpers/utils';
 import { TagManagerPage } from '../../pages/tag-manager';
 
+/** Browser binding installed by Playwright for the confirmation click. */
+declare function startLogoutRecording(): void;
+
 /**
  * A request the app sent, without the query: `GET /settings` for the core api,
  * `POST /colibri/user/logout` for colibri.
@@ -65,6 +68,7 @@ test.describe.serial('session across a reload and a logout', () => {
     const { sharedPage, username } = ctx;
     const backendLogout = `PATCH /users/${username}`;
     const sent: string[] = [];
+    /** Start at the confirmation click. The live session can still send requests while Playwright waits for the button. */
     const record = (request: Request): void => {
       const described = describeRequest(request);
       if (described)
@@ -74,7 +78,12 @@ test.describe.serial('session across a reload and a logout', () => {
     await sharedPage.locator('[data-testid=user-menu-button]').click();
     await sharedPage.locator('[data-testid=logout-button]').click();
     const loggedOut = sharedPage.waitForResponse(response => describeRequest(response.request()) === backendLogout);
-    sharedPage.on('request', record);
+    await sharedPage.exposeFunction('startLogoutRecording', () => {
+      sharedPage.on('request', record);
+    });
+    await sharedPage.getByTestId('inline-confirm-accept').evaluate((button) => {
+      button.addEventListener('click', () => startLogoutRecording(), { capture: true, once: true });
+    });
     await confirmInline(sharedPage);
     await expect.poll(() => sent.includes(backendLogout)).toBe(true);
     sharedPage.off('request', record);
